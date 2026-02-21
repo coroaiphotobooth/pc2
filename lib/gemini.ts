@@ -1,19 +1,25 @@
-
 import { GoogleGenAI } from "@google/genai";
 import { PhotoboothSettings, AspectRatio, Concept } from "../types";
 
 // --- OPENAI HELPER FUNCTIONS ---
 
 // 1. Prepare: Resize Fit to 512 -> Pad to Square -> Return Base64 & Crop Info
-const prepareOpenAIInput = async (base64Str: string, targetSize: number = 512): Promise<{ image: string, mask: string, cropInfo: { x: number, y: number, w: number, h: number } }> => {
+const prepareOpenAIInput = async (
+  base64Str: string,
+  targetSize: number = 512
+): Promise<{
+  image: string;
+  mask: string;
+  cropInfo: { x: number; y: number; w: number; h: number };
+}> => {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      const canvas = document.createElement('canvas');
+      const canvas = document.createElement("canvas");
       canvas.width = targetSize;
       canvas.height = targetSize;
-      
-      const ctx = canvas.getContext('2d');
+
+      const ctx = canvas.getContext("2d");
       if (!ctx) return reject("No Canvas Context");
 
       ctx.clearRect(0, 0, targetSize, targetSize);
@@ -35,21 +41,21 @@ const prepareOpenAIInput = async (base64Str: string, targetSize: number = 512): 
       }
 
       ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
-      const preparedImage = canvas.toDataURL('image/png');
+      const preparedImage = canvas.toDataURL("image/png");
 
-      const maskCanvas = document.createElement('canvas');
+      const maskCanvas = document.createElement("canvas");
       maskCanvas.width = targetSize;
       maskCanvas.height = targetSize;
-      const maskCtx = maskCanvas.getContext('2d');
+      const maskCtx = maskCanvas.getContext("2d");
       if (!maskCtx) return reject("No Mask Context");
-      
-      maskCtx.clearRect(0, 0, targetSize, targetSize);
-      const preparedMask = maskCanvas.toDataURL('image/png');
 
-      resolve({ 
-        image: preparedImage, 
+      maskCtx.clearRect(0, 0, targetSize, targetSize);
+      const preparedMask = maskCanvas.toDataURL("image/png");
+
+      resolve({
+        image: preparedImage,
         mask: preparedMask,
-        cropInfo: { x: offsetX, y: offsetY, w: drawW, h: drawH }
+        cropInfo: { x: offsetX, y: offsetY, w: drawW, h: drawH },
       });
     };
     img.onerror = reject;
@@ -57,24 +63,33 @@ const prepareOpenAIInput = async (base64Str: string, targetSize: number = 512): 
   });
 };
 
-const cropOpenAIResult = async (base64Result: string, cropInfo: { x: number, y: number, w: number, h: number }): Promise<string> => {
+const cropOpenAIResult = async (
+  base64Result: string,
+  cropInfo: { x: number; y: number; w: number; h: number }
+): Promise<string> => {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      const canvas = document.createElement('canvas');
+      const canvas = document.createElement("canvas");
       canvas.width = cropInfo.w;
       canvas.height = cropInfo.h;
-      
-      const ctx = canvas.getContext('2d');
+
+      const ctx = canvas.getContext("2d");
       if (!ctx) return reject("No Context");
 
       ctx.drawImage(
-        img, 
-        cropInfo.x, cropInfo.y, cropInfo.w, cropInfo.h, 
-        0, 0, cropInfo.w, cropInfo.h 
+        img,
+        cropInfo.x,
+        cropInfo.y,
+        cropInfo.w,
+        cropInfo.h,
+        0,
+        0,
+        cropInfo.w,
+        cropInfo.h
       );
 
-      resolve(canvas.toDataURL('image/png'));
+      resolve(canvas.toDataURL("image/png"));
     };
     img.onerror = reject;
     img.src = base64Result;
@@ -83,14 +98,50 @@ const cropOpenAIResult = async (base64Result: string, cropInfo: { x: number, y: 
 
 // --- GEMINI & MAIN LOGIC ---
 
+// --- GEMINI ULTRA PERFORMANCE GUARDS ---
+// NOTE: This runs in the browser. We add "single-flight", retry-on-overload, and a timeout guard
+// to avoid long hangs and accidental double-trigger requests.
 
+let __geminiInFlight: Promise<any> | null = null;
 
-export const generateAIImage = async (base64Source: string, concept: Concept, outputRatio: AspectRatio = '9:16', forceUltraQuality: boolean = false) => {
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const isOverloadError = (err: any): boolean => {
+  const msg = String(err?.message || err?.toString?.() || "").toUpperCase();
+  const status = String(
+    err?.status || err?.code || err?.error?.code || err?.error?.status || ""
+  ).toUpperCase();
+
+  // Common overload signals we have seen from Gemini:
+  // - HTTP 503
+  // - status: UNAVAILABLE
+  // - RESOURCE_EXHAUSTED
+  if (msg.includes("503") || status.includes("503")) return true;
+  if (msg.includes("UNAVAILABLE") || status.includes("UNAVAILABLE")) return true;
+  if (msg.includes("RESOURCE_EXHAUSTED") || status.includes("RESOURCE_EXHAUSTED"))
+    return true;
+  if (msg.includes("HIGH DEMAND") || msg.includes("SPIKES IN DEMAND")) return true;
+  return false;
+};
+
+const estimateBase64Bytes = (b64: string) => {
+  // Rough estimate: base64 length * 3/4 (minus padding). Good enough for logging.
+  const s = b64 || "";
+  const padding = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((s.length * 3) / 4) - padding);
+};
+
+export const generateAIImage = async (
+  base64Source: string,
+  concept: Concept,
+  outputRatio: AspectRatio = "9:16",
+  forceUltraQuality: boolean = false
+) => {
   try {
     const prompt = concept.prompt;
-    const storedSettings = localStorage.getItem('pb_settings');
-    let selectedModel = 'gemini-2.5-flash-image';
-    let promptMode = 'wrapped'; 
+    const storedSettings = localStorage.getItem("pb_settings");
+    let selectedModel = "gemini-2.5-flash-image";
+    let promptMode = "wrapped";
 
     if (storedSettings) {
       const parsedSettings: PhotoboothSettings = JSON.parse(storedSettings);
@@ -99,124 +150,130 @@ export const generateAIImage = async (base64Source: string, concept: Concept, ou
     }
 
     // Default to 'booth' mode if a reference image is provided and mode is 'wrapped' (default)
-    if (concept.refImage && promptMode === 'wrapped') {
-        promptMode = 'booth';
-        console.log("Auto-switching to BOOTH mode for Reference Image workflow");
+    if (concept.refImage && promptMode === "wrapped") {
+      promptMode = "booth";
+      console.log("Auto-switching to BOOTH mode for Reference Image workflow");
     }
 
     if (forceUltraQuality) {
-        selectedModel = 'gemini-3-pro-image-preview';
-        console.log("⚡ FORCE ULTRA QUALITY: Using gemini-3-pro-image-preview");
+      selectedModel = "gemini-3-pro-image-preview";
+      console.log("⚡ FORCE ULTRA QUALITY: Using gemini-3-pro-image-preview");
     }
 
     // --- SEEDREAM (BYTEPLUS) FLOW ---
-    if (selectedModel.startsWith('seedream-') && !forceUltraQuality) {
-        console.log(`Using Seedream (BytePlus) | Model: ${selectedModel}`);
-        
-        let finalSeedreamPrompt = prompt;
-        if (promptMode === 'wrapped') {
-             finalSeedreamPrompt = `Consistent character, high quality, photorealistic. ${prompt}`;
+    if (selectedModel.startsWith("seedream-") && !forceUltraQuality) {
+      console.log(`Using Seedream (BytePlus) | Model: ${selectedModel}`);
+
+      let finalSeedreamPrompt = prompt;
+      if (promptMode === "wrapped") {
+        finalSeedreamPrompt = `Consistent character, high quality, photorealistic. ${prompt}`;
+      }
+
+      try {
+        // CALL NEW ENDPOINT
+        const response = await fetch("/api/image/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: selectedModel, // Sends 'seedream-...' which is valid for /api/image/
+            prompt: finalSeedreamPrompt,
+            imageBase64: base64Source,
+            refImageBase64: concept.refImage || null,
+          }),
+        });
+
+        if (!response.ok) {
+          const errData = await response.json();
+          throw new Error(errData.error || "Seedream Generation Failed");
         }
 
-        try {
-            // CALL NEW ENDPOINT
-            const response = await fetch('/api/image/generate', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    model: selectedModel, // Sends 'seedream-...' which is valid for /api/image/
-                    prompt: finalSeedreamPrompt,
-                    imageBase64: base64Source,
-                    refImageBase64: concept.refImage || null
-                })
-            });
-
-            if (!response.ok) {
-                const errData = await response.json();
-                throw new Error(errData.error || "Seedream Generation Failed");
-            }
-
-            const data = await response.json();
-            return data.imageBase64; 
-            
-        } catch (err: any) {
-             console.warn("Seedream Failed. Falling back to Gemini 2.5.", err);
-             selectedModel = 'gemini-2.5-flash-image';
-        }
+        const data = await response.json();
+        return data.imageBase64;
+      } catch (err: any) {
+        console.warn("Seedream Failed. Falling back to Gemini 2.5.", err);
+        selectedModel = "gemini-2.5-flash-image";
+      }
     }
 
     // --- OPENAI FLOW (GPT-IMAGE) ---
-    if ((selectedModel === 'gpt-image-1.5' || selectedModel.startsWith('gpt-')) && !forceUltraQuality) {
-       const GPT_WORKFLOW_SIZE = 512;
-       console.log(`Using OpenAI Provider | Size: ${GPT_WORKFLOW_SIZE}px`);
-       try {
-         const { image: preparedBase64, mask: maskBase64, cropInfo } = await prepareOpenAIInput(base64Source, GPT_WORKFLOW_SIZE);
-         
-         let finalOpenAIPrompt = prompt;
-         if (promptMode === 'wrapped') {
-            finalOpenAIPrompt = `Strictly preserve the exact pose, facial structure, and composition. ${prompt} . Photorealistic, high fidelity, do not crop, do not zoom.`;
-         }
+    if (
+      (selectedModel === "gpt-image-1.5" || selectedModel.startsWith("gpt-")) &&
+      !forceUltraQuality
+    ) {
+      const GPT_WORKFLOW_SIZE = 512;
+      console.log(`Using OpenAI Provider | Size: ${GPT_WORKFLOW_SIZE}px`);
+      try {
+        const { image: preparedBase64, mask: maskBase64, cropInfo } =
+          await prepareOpenAIInput(base64Source, GPT_WORKFLOW_SIZE);
 
-         // CALL NEW ENDPOINT (Supports gpt- prefix via guard)
-         const response = await fetch('/api/image/generate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-               model: 'gpt-image-1.5', // or selectedModel
-               prompt: finalOpenAIPrompt,
-               imageBase64: preparedBase64,
-               maskBase64: maskBase64,
-               size: GPT_WORKFLOW_SIZE 
-            })
-         });
-         
-         if (!response.ok) {
-            const errData = await response.json();
-            throw new Error(errData.error || "OpenAI Generation Failed");
-         }
-         
-         const data = await response.json();
-         const rawResult = data.imageBase64;
-         return await cropOpenAIResult(rawResult, cropInfo);
-         
-       } catch (err: any) {
-         console.warn("OpenAI Failed. Falling back to Gemini 2.5.", err);
-         selectedModel = 'gemini-2.5-flash-image';
-       }
+        let finalOpenAIPrompt = prompt;
+        if (promptMode === "wrapped") {
+          finalOpenAIPrompt = `Strictly preserve the exact pose, facial structure, and composition. ${prompt} . Photorealistic, high fidelity, do not crop, do not zoom.`;
+        }
+
+        // CALL NEW ENDPOINT (Supports gpt- prefix via guard)
+        const response = await fetch("/api/image/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "gpt-image-1.5", // or selectedModel
+            prompt: finalOpenAIPrompt,
+            imageBase64: preparedBase64,
+            maskBase64: maskBase64,
+            size: GPT_WORKFLOW_SIZE,
+          }),
+        });
+
+        if (!response.ok) {
+          const errData = await response.json();
+          throw new Error(errData.error || "OpenAI Generation Failed");
+        }
+
+        const data = await response.json();
+        const rawResult = data.imageBase64;
+        return await cropOpenAIResult(rawResult, cropInfo);
+      } catch (err: any) {
+        console.warn("OpenAI Failed. Falling back to Gemini 2.5.", err);
+        selectedModel = "gemini-2.5-flash-image";
+      }
     }
 
     // --- GEMINI FLOW ---
     const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
     if (!apiKey) {
-        console.error("CRITICAL: No API Key found (checked GEMINI_API_KEY and API_KEY)");
-        throw new Error("API Key not configured");
+      console.error("CRITICAL: No API Key found (checked GEMINI_API_KEY and API_KEY)");
+      throw new Error("API Key not configured");
     }
     const ai = new GoogleGenAI({ apiKey });
-    const mimeType = base64Source.startsWith('data:image/png') ? 'image/png' : 'image/jpeg';
-    const cleanBase64 = base64Source.split(',')[1];
 
-    if (selectedModel === 'auto' && !forceUltraQuality) {
-       // Auto mode defaults to Flash for speed (1x call only)
-       // Admin should explicitly select Ultra/Pro if high quality is needed
-       selectedModel = 'gemini-2.5-flash-image';
+    const mimeType = base64Source.startsWith("data:image/png")
+      ? "image/png"
+      : "image/jpeg";
+    const cleanBase64 = base64Source.split(",")[1];
+
+    if (selectedModel === "auto" && !forceUltraQuality) {
+      // Auto mode defaults to Flash for speed (1x call only)
+      // Admin should explicitly select Ultra/Pro if high quality is needed
+      selectedModel = "gemini-2.5-flash-image";
     }
 
-    let apiAspectRatio = '9:16';
-    if (outputRatio === '16:9') apiAspectRatio = '16:9';
-    if (outputRatio === '9:16') apiAspectRatio = '9:16';
-    if (outputRatio === '3:2') apiAspectRatio = '4:3';
-    if (outputRatio === '2:3') apiAspectRatio = '3:4';
+    let apiAspectRatio = "9:16";
+    if (outputRatio === "16:9") apiAspectRatio = "16:9";
+    if (outputRatio === "9:16") apiAspectRatio = "9:16";
+    if (outputRatio === "3:2") apiAspectRatio = "4:3";
+    if (outputRatio === "2:3") apiAspectRatio = "3:4";
 
     const executeGenAI = async (model: string, useProConfig: boolean) => {
+      // IMPORTANT: Ultra == model choice only. Do NOT force 1K output here.
+      // For performance parity, keep config minimal unless you add an explicit "Ultra HD 1K" toggle elsewhere.
       const imageConfig: any = { aspectRatio: apiAspectRatio };
-      if (useProConfig) imageConfig.imageSize = '1K';
 
       let finalPrompt = prompt;
       const parts: any[] = [];
 
       // 1. Construct Prompt based on Mode
-      if (promptMode === 'booth') {
-          finalPrompt = `[SYSTEM INSTRUCTION]
+      if (promptMode === "booth") {
+        finalPrompt = `[SYSTEM INSTRUCTION]
 You are a professional photobooth AI. Your task is to TRANSFORM the person from the FIRST image into the style/theme of the SECOND image (Reference).
 
 [CRITICAL RULES]
@@ -233,8 +290,8 @@ You are a professional photobooth AI. Your task is to TRANSFORM the person from 
 
 [THEME INSTRUCTION]
 ${prompt}`;
-      } else if (promptMode === 'wrapped') {
-          finalPrompt = `Edit the provided photo.
+      } else if (promptMode === "wrapped") {
+        finalPrompt = `Edit the provided photo.
 Rules:
 - Detect ALL people in the photo and keep the SAME number of people.
 - Preserve each person’s identity (face, skin tone, age, gender, expression).
@@ -249,64 +306,153 @@ Instruction: ${prompt}`;
       parts.push({ inlineData: { data: cleanBase64, mimeType: mimeType } });
 
       // 4. Add Reference Image (Image 2) - if exists
-      if (concept.refImage && concept.refImage.trim() !== '') {
-         console.log("Adding Reference Image to Prompt Context");
-         const refClean = concept.refImage.includes(',') ? concept.refImage.split(',')[1] : concept.refImage;
-         parts.push({ inlineData: { data: refClean, mimeType: 'image/png' } });
-         
-         // Legacy append for wrapped mode (since we constructed finalPrompt above without it for wrapped)
-         if (promptMode === 'wrapped') {
-             // We need to modify the text part we already pushed, or just append to it if we hadn't pushed it yet.
-             // Since we pushed it, let's update it.
-             parts[0].text += `\n\n[IMPORTANT]: The SECOND image provided is a VISUAL REFERENCE for the style, background, or clothing. Combine the person from the FIRST image with the style/aesthetics of the SECOND image.`;
-         }
+      if (concept.refImage && concept.refImage.trim() !== "") {
+        console.log("Adding Reference Image to Prompt Context");
+        const refClean = concept.refImage.includes(",")
+          ? concept.refImage.split(",")[1]
+          : concept.refImage;
+        parts.push({ inlineData: { data: refClean, mimeType: "image/png" } });
+
+        // Legacy append for wrapped mode
+        if (promptMode === "wrapped") {
+          parts[0].text +=
+            `\n\n[IMPORTANT]: The SECOND image provided is a VISUAL REFERENCE for the style, background, or clothing. ` +
+            `Combine the person from the FIRST image with the style/aesthetics of the SECOND image.`;
+        }
       }
 
-      console.log(`Generating with ${model}... Mode: ${promptMode.toUpperCase()} | RefImage: ${!!concept.refImage}`);
-      
-      return await ai.models.generateContent({
-        model: model,
-        contents: { parts: parts },
-        config: { imageConfig: imageConfig }
-      });
+      // --- Debug: payload and config ---
+      const payloadBytes =
+        estimateBase64Bytes(cleanBase64) +
+        (concept.refImage
+          ? estimateBase64Bytes(
+              concept.refImage.includes(",")
+                ? concept.refImage.split(",")[1]
+                : concept.refImage
+            )
+          : 0);
+
+      console.log(
+        `[Gemini] model=${model} mode=${promptMode.toUpperCase()} ref=${!!concept.refImage} aspect=${apiAspectRatio} payload≈${Math.round(
+          payloadBytes / 1024
+        )}KB config=${JSON.stringify(imageConfig)}`
+      );
+
+      // --- Timeout + retry (overload only) ---
+      const TIMEOUT_MS = 90_000; // 90s guard to avoid "stuck" UX in client
+      const MAX_RETRIES = 2;
+
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        const attemptLabel = attempt === 0 ? "try" : `retry#${attempt}`;
+        const started = performance.now();
+
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), TIMEOUT_MS);
+
+        try {
+          console.log(`[Gemini] ${attemptLabel} start...`);
+          const res = await ai.models.generateContent({
+            model: model,
+            contents: { parts: parts },
+            config: { imageConfig: imageConfig },
+            // Some SDK versions accept AbortSignal; if ignored, it's still safe.
+            signal: controller.signal as any,
+          } as any);
+
+          console.log(
+            `[Gemini] ${attemptLabel} done in ${Math.round(performance.now() - started)}ms`
+          );
+          window.clearTimeout(timer);
+          return res;
+        } catch (err: any) {
+          window.clearTimeout(timer);
+
+          const took = Math.round(performance.now() - started);
+          const aborted =
+            err?.name === "AbortError" ||
+            String(err?.message || "").toLowerCase().includes("aborted");
+          console.warn(`[Gemini] ${attemptLabel} failed after ${took}ms`, err);
+
+          if (aborted) {
+            throw new Error(
+              `Ultra render timeout after ${Math.round(TIMEOUT_MS / 1000)}s. Please try again.`
+            );
+          }
+
+          if (attempt < MAX_RETRIES && isOverloadError(err)) {
+            const backoff = attempt === 0 ? 1000 : 2000;
+            console.warn(
+              `[Gemini] overload detected. Backing off ${backoff}ms then retrying...`
+            );
+            await sleep(backoff);
+            continue;
+          }
+
+          throw err;
+        }
+      }
+
+      throw new Error("Gemini generation failed (exhausted retries)");
     };
 
-    let response;
-    try {
-      const usePro = selectedModel.includes('pro') || selectedModel === 'gemini-3-pro-image-preview';
-      response = await executeGenAI(usePro ? 'gemini-3-pro-image-preview' : 'gemini-2.5-flash-image', usePro);
-    } catch (err: any) {
-      console.warn(`Model ${selectedModel} failed. Reason:`, err.message);
-      
-      // Only fallback if NOT forcing ultra quality. 
-      // If user forced Ultra, they likely prefer an error over a downgraded/slow result.
-      if (!forceUltraQuality && (selectedModel.includes('pro'))) {
-         console.log("Falling back to gemini-2.5-flash-image...");
-         response = await executeGenAI('gemini-2.5-flash-image', false);
-      } else {
-        throw err;
+    // Prevent accidental double-trigger on the client (common cause of long hangs)
+    if (__geminiInFlight) {
+      console.warn(
+        "[Gemini] A generation is already in progress. Reusing the in-flight promise."
+      );
+      return await __geminiInFlight;
+    }
+
+    __geminiInFlight = (async () => {
+      let res: any;
+      try {
+        const usePro =
+          selectedModel.includes("pro") || selectedModel === "gemini-3-pro-image-preview";
+        res = await executeGenAI(
+          usePro ? "gemini-3-pro-image-preview" : "gemini-2.5-flash-image",
+          usePro
+        );
+      } catch (err: any) {
+        console.warn(`Model ${selectedModel} failed. Reason:`, err?.message || err);
+
+        // Only fallback if NOT forcing ultra quality.
+        // If user forced Ultra, they likely prefer an error over a downgraded result.
+        if (!forceUltraQuality && selectedModel.includes("pro")) {
+          console.log("Falling back to gemini-2.5-flash-image...");
+          res = await executeGenAI("gemini-2.5-flash-image", false);
+        } else {
+          throw err;
+        }
       }
+      return res;
+    })();
+
+    let response: any;
+    try {
+      response = await __geminiInFlight;
+    } finally {
+      __geminiInFlight = null;
     }
 
     const candidates = response.candidates;
     if (candidates && candidates.length > 0) {
       const candidate = candidates[0];
       if (candidate.content && candidate.content.parts) {
-          for (const part of candidate.content.parts) {
-            if (part.inlineData) {
-              const mt = part.inlineData.mimeType || 'image/png';
-              return `data:${mt};base64,${part.inlineData.data}`;
-            }
+        for (const part of candidate.content.parts) {
+          if (part.inlineData) {
+            const mt = part.inlineData.mimeType || "image/png";
+            return `data:${mt};base64,${part.inlineData.data}`;
           }
-          for (const part of candidate.content.parts) {
-             if (part.text) {
-                 console.warn("Gemini returned text only:", part.text);
-                 throw new Error(`AI Generation Refused: ${part.text}`);
-             }
+        }
+        for (const part of candidate.content.parts) {
+          if (part.text) {
+            console.warn("Gemini returned text only:", part.text);
+            throw new Error(`AI Generation Refused: ${part.text}`);
           }
+        }
       }
-      if (candidate.finishReason && candidate.finishReason !== 'STOP') {
-          throw new Error(`Generation blocked. Reason: ${candidate.finishReason}`);
+      if (candidate.finishReason && candidate.finishReason !== "STOP") {
+        throw new Error(`Generation blocked. Reason: ${candidate.finishReason}`);
       }
     }
     throw new Error("No image data returned from Gemini (Empty Response)");
